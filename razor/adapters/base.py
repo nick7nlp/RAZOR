@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 _REGISTRY: Dict[str, type] = {}
+STABLE_GATE_THRESHOLD = 0.999
 
 
 def register(name: str) -> Callable[[type], type]:
@@ -78,6 +79,9 @@ class MoEContext:
     spec: RouterSpec
     promoted: Optional[torch.Tensor] = None
     promoted_weight: Optional[torch.Tensor] = None
+    # Log mixture scores from the native projection, before normalization or
+    # selected-weight rounding. Selection-only biases are not included.
+    log_scores: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -250,6 +254,12 @@ class MoEAdapter:
         flat = hidden.reshape(-1, hidden.shape[-1])
         spec = self.router_spec(block)
         gate_weight = self.gate_module(block).weight
+        if (self.route is MoEAdapter.route
+                and self.promoted_route is MoEAdapter.promoted_route):
+            selected, weights, promoted, promoted_weight, log_scores = self._route(
+                flat, gate_weight, spec, with_log_scores=True)
+            return MoEContext(flat, flat, selected, weights, spec,
+                              promoted, promoted_weight, log_scores)
         # route() remains the overridable entry point for the routed set.
         # promoted_route() reads the same router independently, so an override
         # of route() that changes weight semantics would not be reflected in
@@ -336,7 +346,8 @@ class MoEAdapter:
 
     @staticmethod
     @torch.no_grad()
-    def _route(hidden: torch.Tensor, gate_weight: torch.Tensor, spec: RouterSpec):
+    def _route(hidden: torch.Tensor, gate_weight: torch.Tensor, spec: RouterSpec,
+               *, with_log_scores: bool = False):
         """Shared routing core: selection, weights and the promoted expert."""
         if hidden.ndim != 2 or gate_weight.ndim != 2 or hidden.shape[1] != gate_weight.shape[1]:
             raise ValueError("router input and projection shapes disagree")
@@ -395,9 +406,13 @@ class MoEAdapter:
             weights = weights / denom
         promoted = promoted_weight = None
         if spec.top_k < E:
-            extra = scores.topk(spec.top_k + 1, dim=-1, sorted=True)
-            promoted = extra.indices[:, -1]
-            admissible = torch.isfinite(extra.values[:, -1])
+            # Separate topk(k) and topk(k+1) calls can break ties differently.
+            # Keep the native winners and choose only from their complement.
+            outside = scores.clone().scatter_(1, selected, float("-inf"))
+            best, promoted = outside.max(dim=-1)
+            admissible = torch.isfinite(best)
+            unselected = torch.ones_like(scores, dtype=torch.bool).scatter_(1, selected, False)
+            promoted = torch.where(admissible, promoted, unselected.to(torch.int8).argmax(-1))
             promoted_weight = probs.gather(1, promoted.unsqueeze(1)).squeeze(1)
             if spec.normalize:
                 promoted_weight = promoted_weight / denom.squeeze(1)
@@ -411,6 +426,25 @@ class MoEAdapter:
             weights = weights.to(spec.weights_dtype)
         dense = torch.zeros(E, hidden.shape[0], dtype=torch.float32, device=hidden.device)
         dense.scatter_(0, selected.t(), weights.t().float())
+        if with_log_scores:
+            log_scores = None
+            if spec.normalize and (dense / spec.scaling > STABLE_GATE_THRESHOLD).any():
+                # Reuse the native projection; never reselect in higher precision.
+                precise = logits.double()
+                if spec.score_fn is not None:
+                    # An arbitrary native score function need not equal kind.
+                    # If it underflows, the collector refuses an undefined
+                    # survivor mixture instead of inventing replacement mass.
+                    log_scores = probs.double().log()
+                elif spec.kind == "softmax":
+                    log_scores = precise
+                elif spec.kind == "sigmoid":
+                    log_scores = F.logsigmoid(precise)
+                else:  # sqrt(softplus): log softplus(x) approaches x for x << 0.
+                    log_scores = 0.5 * torch.where(
+                        precise < -40, precise, F.softplus(precise).log())
+                log_scores = log_scores.masked_fill(~torch.isfinite(scores), float("-inf"))
+            return selected, dense, promoted, promoted_weight, log_scores
         return selected, dense, promoted, promoted_weight
 
     def expert_bank(self, block: nn.Module) -> nn.Module:

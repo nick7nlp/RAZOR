@@ -199,10 +199,20 @@ def test_top1_keeps_three_baselines(family, normalize, monkeypatch):
 
 
 @pytest.mark.parametrize("saturated_is_padding", [False, True])
+@pytest.mark.parametrize("expose_log_scores", [False, True])
 @torch.no_grad()
-def test_saturated_gates_disable_only_razor_for_valid_tokens(saturated_is_padding, monkeypatch):
+def test_saturated_gates_require_observable_survivors(saturated_is_padding, expose_log_scores, monkeypatch):
     model = tiny_model("Qwen3Moe", monkeypatch)
     adapter = get_adapter(model.config)
+    if not expose_log_scores:
+        original = adapter.context
+
+        def weights_only(*args, **kwargs):
+            context = original(*args, **kwargs)
+            context.log_scores = None
+            return context
+
+        monkeypatch.setattr(adapter, "context", weights_only)
     block = adapter.moe_blocks(model)[0].module
     block.gate.weight.zero_()
     block.gate.weight[0, 0] = 1000.0
@@ -214,18 +224,21 @@ def test_saturated_gates_disable_only_razor_for_valid_tokens(saturated_is_paddin
         collector.set_attention_mask(torch.tensor([[int(not saturated_is_padding), 1]]))
         block(hidden)
         record = collector.finalize()["main_0"]
-        assert record["razor_supported"] is saturated_is_padding
-        assert ("counterfactual_delta_mean" in record) is saturated_is_padding
-        assert ("counterfactual_delta_sum" in record) is saturated_is_padding
-        assert ("counterfactual_delta_square_sum" in record) is saturated_is_padding
-        assert ("counterfactual_delta_rms" in record) is saturated_is_padding
-        if not saturated_is_padding:
+        supported = saturated_is_padding or expose_log_scores
+        assert record["razor_supported"] is supported
+        assert ("counterfactual_delta_mean" in record) is supported
+        assert ("counterfactual_delta_sum" in record) is supported
+        assert ("counterfactual_delta_square_sum" in record) is supported
+        assert ("counterfactual_delta_rms" in record) is supported
+        if not supported:
             assert metrics.available(record) == ["reap", "ean", "frequency"]
+        else:
+            assert torch.isfinite(metrics.score(record, "razor")).all()
         hidden.zero_()
         hidden[:, :, 1] = 1.0
         collector.set_attention_mask(torch.ones(1, 2, dtype=torch.long))
         block(hidden)
-        assert collector.finalize()["main_0"]["razor_supported"] is saturated_is_padding
+        assert collector.finalize()["main_0"]["razor_supported"] is supported
     finally:
         collector.remove()
 

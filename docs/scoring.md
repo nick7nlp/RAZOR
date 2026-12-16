@@ -50,12 +50,22 @@ The numerator is the norm of a vector difference: the promoted residual can
 reinforce or cancel the removed one, so the two cannot be combined after taking
 norms. Setting $w_r=0$ recovers RCS-LOO.
 
+Selection preserves the native top-$k$ winners and picks the highest-scoring
+eligible expert outside that set; tied outsiders use the lowest expert index.
+Group eligibility stays fixed to the original route. For a given token, each
+single-expert deletion uses the same outsider. This local counterfactual does
+not recompute the candidates after jointly pruning several experts.
+
 **RAZOR** (`--method razor`) is RCS-Refill under conditional RMS aggregation.
 `razor` and `rcs-refill` name the same scoring rule.
 
-Both denominators are clamped from below by $10^{-6}$. The identities
-describe the unclamped quantity; when the floor is active the computed score can
-differ from exact local damage.
+For normalized weights above 0.999, the collector evaluates the mixtures before
+and after deletion directly in float64, avoiding cancellation in $1-w_i$ and the
+refill numerator. When available, log mixture scores from the native router
+projection preserve the relative survivor weights even after native weights
+round to one or underflow to zero. This changes neither the native selected set
+nor its selection-only correction bias. Other entries use the identities above;
+neither denominator is clipped.
 
 ## Aggregation
 
@@ -83,10 +93,14 @@ REAP and EAN accept the same options; `frequency` always uses routed counts.
 
 ## Requirements
 
-- The RCS criteria require top-$k\ge 2$ and $w_i<1$ for every routed pair.
-  A layer with a saturated normalized gate reports `razor_supported=False`; the
-  baselines remain available.
-- RCS-Refill requires $k<E$ and an observable rank-$(k+1)$ score. Adapters
+- The RCS criteria require top-$k\ge 2$. Normalized deletion additionally
+  requires observable, positive survivor mass. Saturated native weights can
+  still be scored when the adapter provides finite log scores for survivors;
+  otherwise the collector uses the observed weights. If neither representation
+  retains survivor mass, the layer reports `razor_supported=False` and the
+  baselines remain available. Not all custom score functions or adapters expose
+  log scores before underflow.
+- RCS-Refill requires $k<E$ and observable scores outside the selected set. Adapters
   whose native block hands down only the routed winners replay the router and
   accept the replay only if it reproduces the native selection exactly;
   otherwise the layer reports `refill_supported=False` and `rcs-loo` remains

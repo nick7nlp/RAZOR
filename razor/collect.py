@@ -10,16 +10,69 @@ from typing import Dict, List, Optional
 import torch
 
 from .adapters import MoEAdapter
-from .adapters.base import MoEBlock
+from .adapters.base import MoEBlock, STABLE_GATE_THRESHOLD
 
 SALIENCY_FILENAME = "observer_data.pt"
 SALIENCY_ALIASES = ("observer_data.pt", "saliency.pt")
 PARTIAL_FILENAME = "observer_data.partial.pt"
 
-# Both deletion denominators are clamped from below by this floor. The scoring
-# identities describe the unclamped quantity, so a score computed while the
-# floor is active can differ from exact local damage. See docs/scoring.md.
-DENOM_FLOOR = 1e-6
+@torch.no_grad()
+def _stable_deletions(adapter, block, context, token_mask, refill):
+    """Rebuild dominant-expert deletions in bounded token chunks, in float64.
+
+    Returns None when survivor mass is unobservable. Log scores preserve it
+    even when native normalized weights round to one or underflow to zero.
+    """
+    lam = float(context.spec.scaling)
+    gates = context.weights / lam
+    dominant, expert = gates.max(0)
+    tokens = ((dominant > STABLE_GATE_THRESHOLD) & token_mask).nonzero().flatten()
+    if not tokens.numel():
+        return tokens, expert[tokens], None
+    selected = context.selected[tokens]
+    ids = (torch.cat((selected, context.promoted[tokens, None]), dim=1)
+           if refill else selected)
+    if context.log_scores is not None:
+        logs = context.log_scores[tokens].gather(1, ids).double()
+    else:
+        logs = gates.t()[tokens].gather(1, selected).double().log()
+        if refill:
+            extra = (context.promoted_weight[tokens].double() / lam).log()
+            logs = torch.cat((logs, extra[:, None]), dim=1)
+    k = selected.shape[1]
+    deleted = selected == expert[tokens, None]
+    loo_logs = logs[:, :k].masked_fill(deleted, float("-inf"))
+    if not torch.isfinite(loo_logs.logsumexp(-1)).all():
+        return None
+    values = torch.empty(tokens.numel(), 3, dtype=torch.float64, device=gates.device)
+    for start in range(0, tokens.numel(), 64):
+        stop = min(start + 64, tokens.numel())
+        index, support = tokens[start:stop], ids[start:stop]
+        hidden = context.hidden[index]
+        vectors = torch.empty(*support.shape, hidden.shape[-1],
+                              dtype=torch.float64, device=hidden.device)
+        for e in support.unique().tolist():
+            row, slot = (support == e).nonzero(as_tuple=True)
+            vectors[row, slot] = adapter.expert_forward(block, hidden[row], e, e + 1)[0].double()
+        before_weights = logs[start:stop, :k].softmax(-1)
+        before = (before_weights[..., None] * vectors[:, :k]).sum(1)
+        after_weights = loo_logs[start:stop].softmax(-1)
+        after = (after_weights[..., None] * vectors[:, :k]).sum(1)
+        which = deleted[start:stop].to(torch.int64).argmax(-1)
+        removed = vectors[torch.arange(stop - start, device=gates.device), which]
+        # Sum differences to retain tiny residuals when before rounds to f_i.
+        residual = (before_weights[..., None] * (removed[:, None] - vectors[:, :k])).sum(1)
+        mass = before_weights.gather(1, which[:, None]).squeeze(1)
+        values[start:stop, 0] = lam * mass * residual.norm(dim=-1)
+        values[start:stop, 1] = lam * (before - after).norm(dim=-1)
+        if refill:
+            after_logs = logs[start:stop].clone()
+            after_logs[:, :k].masked_fill_(deleted[start:stop], float("-inf"))
+            refilled = (after_logs.softmax(-1)[..., None] * vectors).sum(1)
+            values[start:stop, 2] = lam * (before - refilled).norm(dim=-1)
+    if not torch.isfinite(values[:, :3 if refill else 2]).all():
+        raise RuntimeError("non-finite explicit counterfactual mixtures")
+    return tokens, expert[tokens], values
 
 
 def find_saliency(path) -> Optional[Path]:
@@ -126,9 +179,6 @@ class SaliencyCollector:
                     raise ValueError(f"{tag}: attention mask does not match MoE inputs")
                 token_mask = self._mask.reshape(-1).to(flat.device).bool()
             routed &= token_mask.unsqueeze(0)
-            if supported and renorm:
-                eps = torch.finfo(torch.float32).eps
-                supported = not bool((routed & ((1.0 - gates) <= eps)).any())
             supported = supported and self.state.get(tag, {}).get("razor_supported", True)
             promoted, promoted_weight = context.promoted, context.promoted_weight
             # Refill is defined for both gate semantics: with renormalized gates
@@ -139,6 +189,11 @@ class SaliencyCollector:
                       and self.state.get(tag, {}).get("refill_supported", True))
             if refill and (promoted.shape != (T,) or promoted_weight.shape != (T,)):
                 raise RuntimeError(f"{tag}: promoted routing tensors do not match the token count")
+            stable = None
+            if supported and renorm:
+                stable = _stable_deletions(adapter, block, context, token_mask, refill)
+                if stable is None:
+                    supported = refill = False
             sel_flat = selected[token_mask].reshape(-1)
             frequency = torch.bincount(sel_flat, minlength=E)
             d = {key: torch.zeros(E, dtype=torch.float64, device=flat.device)
@@ -190,10 +245,20 @@ class SaliencyCollector:
                     u = gates[lo:hi]
                     # RCS: contribution magnitude relative to the consensus.
                     rcs = (lam * residual * u).double()
+                    near = u > STABLE_GATE_THRESHOLD
+                    # These entries are replaced by the explicit calculation;
+                    # a harmless denominator avoids intermediate 0/0 values.
+                    safe_denom = torch.where(near, 1.0, 1 - u)
+                    delta = (lam * residual * u / safe_denom).double()
+                    tokens, experts, stable_values = stable
+                    here = (experts >= lo) & (experts < hi)
+                    if here.any():
+                        rows, cols = experts[here] - lo, tokens[here]
+                        rcs[rows, cols] = stable_values[here, 0]
+                        delta[rows, cols] = stable_values[here, 1]
                     d["rcs"][lo:hi] = rcs.sum(1)
                     d["rcs2"][lo:hi] = rcs.square().sum(1)
                     # RCS-LOO: Proposition 2, fixed routed support.
-                    delta = (lam * residual * u / (1 - u).clamp_min(DENOM_FLOOR)).double()
                     d["cf"][lo:hi] = delta.sum(1)
                     d["cf2"][lo:hi] = delta.square().sum(1)
                     if refill:
@@ -205,8 +270,10 @@ class SaliencyCollector:
                                  - promoted_gate.view(1, T, 1) * promoted_residual.unsqueeze(0))
                         magnitude = torch.linalg.vector_norm(shift, dim=-1)
                         magnitude = torch.where(routed[lo:hi], magnitude, 0.0)
-                        denominator = (1 - u + promoted_gate.unsqueeze(0)).clamp_min(DENOM_FLOOR)
+                        denominator = torch.where(near, 1.0, 1 - u + promoted_gate.unsqueeze(0))
                         refill_delta = (lam * magnitude / denominator).double()
+                        if here.any():
+                            refill_delta[rows, cols] = stable_values[here, 2]
                         d["rfl"][lo:hi] = refill_delta.sum(1)
                         d["rfl2"][lo:hi] = refill_delta.square().sum(1)
             elif supported:

@@ -340,7 +340,8 @@ def test_duplicate_keep_json_keys_are_rejected_before_loading(source, tmp_path, 
     assert not out.exists()
 
 
-def test_late_saturation_blocks_razor_after_serialization(source, tmp_path):
+@pytest.mark.parametrize("expose_log_scores", [False, True])
+def test_late_saturation_after_serialization(source, tmp_path, expose_log_scores, monkeypatch):
     from razor.adapters import get_adapter
     from razor.collect import SaliencyCollector
 
@@ -352,7 +353,17 @@ def test_late_saturation_blocks_razor_after_serialization(source, tmp_path):
     model, adapter = pipeline.loader.load_model(str(src), dtype=torch.float32, device_map="cpu", verbose=False)
     block = adapter.moe_blocks(model)[0].module
     assert adapter.router_spec(block).normalize is True
-    collector = SaliencyCollector(get_adapter(model.config)).install(model)
+    scoring_adapter = get_adapter(model.config)
+    if not expose_log_scores:
+        original = scoring_adapter.context
+
+        def weights_only(*args, **kwargs):
+            context = original(*args, **kwargs)
+            context.log_scores = None
+            return context
+
+        monkeypatch.setattr(scoring_adapter, "context", weights_only)
+    collector = SaliencyCollector(scoring_adapter).install(model)
     try:
         with torch.no_grad():
             block.gate.weight.zero_()
@@ -369,6 +380,13 @@ def test_late_saturation_blocks_razor_after_serialization(source, tmp_path):
     finally:
         collector.remove()
     loaded = pipeline._load_saliency(sal)["main_0"]
+    if expose_log_scores:
+        assert loaded["razor_supported"] and loaded["refill_supported"]
+        assert torch.isfinite(loaded["rcs_refill_rms"]).all()
+        pipeline.prune(str(src), str(tmp_path / "razor"), ratio=0.5, saliency=str(sal),
+                       dtype=torch.float32, verbose=False)
+        assert (tmp_path / "razor" / "config.json").is_file()
+        return
     assert loaded["razor_supported"] is False and "counterfactual_delta_mean" not in loaded
     with pytest.raises((ValueError, KeyError), match="RAZOR|razor|counterfactual"):
         pipeline.prune(str(src), str(tmp_path / "razor"), ratio=0.5, saliency=str(sal))
